@@ -168,6 +168,90 @@ async fn fetch_cursor_update(cache: &CredentialsCache) -> CursorUpdate {
     }
 }
 
+/// Merge a poll tick's result into the shared cache: a successful fetch always
+/// replaces the cache, but a failed fetch (`data: None`) keeps the previous
+/// successful payload in place instead of blanking it, and stamps the new
+/// error/timestamp onto it so staleness is still visible to the UI.
+/// This prevents a single failed tick — e.g. after sleep/wake, a network
+/// blip, or an auth hiccup — from freezing the tray on a stale percentage
+/// (potentially reading "100%" long after the window actually reset) with
+/// no indication anything went wrong.
+fn merge_usage_update<T: Clone>(
+    slot: &Arc<Mutex<Option<T>>>,
+    incoming: &T,
+) where
+    T: HasPayload,
+{
+    let mut lock = slot.lock().unwrap();
+    if incoming.has_data() {
+        *lock = Some(incoming.clone());
+        return;
+    }
+    match lock.as_mut() {
+        Some(existing) if existing.has_data() => {
+            existing.set_error_and_timestamp(incoming.error(), incoming.timestamp());
+        }
+        _ => {
+            *lock = Some(incoming.clone());
+        }
+    }
+}
+
+trait HasPayload {
+    fn has_data(&self) -> bool;
+    fn error(&self) -> Option<String>;
+    fn timestamp(&self) -> String;
+    fn set_error_and_timestamp(&mut self, error: Option<String>, timestamp: String);
+}
+
+impl HasPayload for UsageUpdate {
+    fn has_data(&self) -> bool {
+        self.data.is_some()
+    }
+    fn error(&self) -> Option<String> {
+        self.error.clone()
+    }
+    fn timestamp(&self) -> String {
+        self.timestamp.clone()
+    }
+    fn set_error_and_timestamp(&mut self, error: Option<String>, timestamp: String) {
+        self.error = error;
+        self.timestamp = timestamp;
+    }
+}
+
+impl HasPayload for CodexUpdate {
+    fn has_data(&self) -> bool {
+        self.data.is_some()
+    }
+    fn error(&self) -> Option<String> {
+        self.error.clone()
+    }
+    fn timestamp(&self) -> String {
+        self.timestamp.clone()
+    }
+    fn set_error_and_timestamp(&mut self, error: Option<String>, timestamp: String) {
+        self.error = error;
+        self.timestamp = timestamp;
+    }
+}
+
+impl HasPayload for CursorUpdate {
+    fn has_data(&self) -> bool {
+        self.data.is_some()
+    }
+    fn error(&self) -> Option<String> {
+        self.error.clone()
+    }
+    fn timestamp(&self) -> String {
+        self.timestamp.clone()
+    }
+    fn set_error_and_timestamp(&mut self, error: Option<String>, timestamp: String) {
+        self.error = error;
+        self.timestamp = timestamp;
+    }
+}
+
 /// Fetches Claude, Codex, and Cursor usage concurrently, updates caches, emits events, and refreshes the tray.
 pub async fn poll_all_providers(
     app: &AppHandle,
@@ -245,14 +329,14 @@ pub async fn poll_all_providers(
     );
 
     if let Some(update) = claude_opt {
-        *latest_usage.lock().unwrap() = Some(update.clone());
+        merge_usage_update(&latest_usage, &update);
         let _ = app.emit("usage-update", &update);
     }
 
-    *latest_codex.lock().unwrap() = Some(codex_update.clone());
+    merge_usage_update(&latest_codex, &codex_update);
     let _ = app.emit("codex-update", &codex_update);
 
-    *latest_cursor.lock().unwrap() = Some(cursor_update.clone());
+    merge_usage_update(&latest_cursor, &cursor_update);
     let _ = app.emit("cursor-update", &cursor_update);
 
     if let Some(update) = billing_opt {
